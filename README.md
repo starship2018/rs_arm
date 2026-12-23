@@ -33,7 +33,6 @@ RS 专用 MuJoCo 动力学场景、视觉检测、轨迹/IK 和 MCP 抓取 Agent
 ## 安装
 
 ```bash
-cd /home/robot/ReBot_Arm_DigitalTwin_RS
 ./setup.sh --check       # 只检查，不修改系统
 ./setup.sh --yes         # 一键安装依赖、资源并构建
 ./rebotarm doctor        # 安装完成后复查
@@ -68,7 +67,60 @@ submodule 或嵌套 Git 仓库，一次普通 clone 即可取得完整构建输�
 ./rebotarm start web
 ```
 
-打开 `http://localhost:3002`，ROS 目标选择 `/rebotarm_rs`。
+### 在网页连接并验证联动
+
+1. 两个终端保持运行。在运行仿真的电脑上打开 `http://localhost:3002`，进入「ROS2 桥接」面板，控制目标选「RS 仿真（/rebotarm_rs）」。
+2. 在 WebSocket 输入框实际填入 `ws://127.0.0.1:9090`，点「连接 ROS」。灰色地址只是占位提示。从另一台电脑访问时，网页用 `http://<仿真电脑的IP>:3002`，WebSocket 用 `ws://<仿真电脑的IP>:9090`。`web_mujoco` 的 `5173` 页面在浏览器内独立运行物理仿真，没有 ROS 连接。
+3. 等待页面显示「RS 仿真：已自动允许网页控制」，勾选「镜像 RS MuJoCo 实际状态到网页」。小幅拖动 J1 滑块，确认桌面 MuJoCo 窗口里的机械臂转动，网页模型跟随仿真反馈。默认 `physics` 模式下，仿真按动力学追踪关节目标，网页接收的是实际关节角，因此两边的画面可能有短暂延迟。
+
+联动成功后，可以用滑块控制六个关节和夹爪，尝试末端位姿控制，或通过俯视相机观察彩色物块和抓取过程。这一路使用 `/rebotarm_rs` 的 Fake Driver。
+
+### 网页滑块到 MuJoCo 的数据流
+
+```mermaid
+sequenceDiagram
+    participant Web as 网页控制台
+    participant Bridge as rosbridge
+    participant Driver as Fake Driver
+    participant Sim as 桌面 MuJoCo
+    Web->>Bridge: WebSocket 发送 J1 目标角度
+    Bridge->>Driver: 发布 ROS 关节指令
+    Driver->>Sim: 发布逐步变化的参考角度
+    Sim->>Sim: 计算运动并更新桌面模型
+    Sim-->>Bridge: 发布实际关节角度
+    Bridge-->>Web: WebSocket 回传关节状态
+    Web->>Web: 镜像开启时用反馈更新网页模型
+```
+
+1. **网页发送目标角度。** 例如把 J1 从 `0°` 拖到 `10°`，网页将角度转换为弧度（约 `0.175 rad`），平滑发送拖动过程中的目标，并在松手后发送最终值。rosbridge 将这些 WebSocket 消息发布到 ROS 话题 `/rebotarm_rs/joints/joint1/cmd/mit`。
+2. **MuJoCo 跟踪参考角度。** Fake Driver 按速度限制逐步更新关节位置，并通过 `/rebotarm_rs/joint_states` 提供给 MuJoCo。默认 `physics` 模式下，MuJoCo 用动力学计算机械臂如何跟踪这些角度，桌面窗口显示计算得出的姿态。
+3. **网页接收实际角度。** MuJoCo 将当前角度发布到 `/rebotarm_rs/mujoco/joint_states`，rosbridge 再通过 WebSocket 转发给网页。物理仿真需要时间追上目标，因此滑块给出的 `10°` 和 MuJoCo 此刻的角度可能暂时不同。
+
+「镜像目标关节状态到网页」控制最后一步的显示。在 RS 仿真模式下，该开关显示为「镜像 RS MuJoCo 实际状态到网页」。勾选后，网页模型会跟随回传的实际角度。拖动时，网页会短暂保留你刚设置的姿态，避免较早的反馈把滑块拉回去。取消勾选后，只要 ROS 已连接且仿真驱动已就绪，滑块仍会发送指令，网页模型与桌面模型可能显示不同的姿态。
+
+``` text
+rosbridge 是ROS（机器人操作系统）生态中的一个通信桥接组件，它的核心作用是让非 ROS 程序（如网页浏览器、手机 App、Python 脚本）能够与 ROS 系统进行交互。
+它的典型应用场景是开发机器人的 Web 监控界面或远程控制台。
+
+- 配套客户端：官方及社区提供了多种语言的客户端库，方便你直接调用，例如 roslibjs (JavaScript)、roslibpy (Python)、jrosbridge (Java) 等。
+
+- 常用包：通常你安装的是 rosbridge_suite，它包含核心库 rosbridge_library、WebSocket 服务端 rosbridge_server 以及提供 ROS 信息查询服务的 rosapi。
+它主要通过 JSON + WebSocket 来实现：
+
+协议层 (Rosbridge Protocol)：定义了一套基于 JSON 的指令格式。任何能发送 JSON 的语言，都可以通过这套指令来发布/订阅话题、调用服务等。
+
+传输层 (通常用 WebSocket)：rosbridge_server 包提供了一个 WebSocket 服务端。因为 WebSocket 是低延迟的双向通信，特别适合网页浏览器与机器人之间的实时数据交换。
+```
+
+### 仿真连接排查与启动选项
+
+页面仍显示「离线」时，检查地址和 `9090` 端口。若显示桥接已连接但目标未就绪，在仿真电脑的第三个终端检查以下话题是否有数据：
+
+```bash
+source scripts/rs_env.sh
+ros2 topic echo /rebotarm_rs/arm_status --once
+ros2 topic echo /rebotarm_rs/mujoco/joint_states --once
+```
 
 无窗口/运动学运行：
 
@@ -124,7 +176,7 @@ REBOTARM_RS_HARDWARE_CONFIRM=I_UNDERSTAND_RS_WILL_MOVE \
 ## 三层频率
 
 | 层 | 默认频率 | 职责 |
-|---|---:|---|
+| --- | ---: | --- |
 | 网页目标 | 最高 60 Hz | 关节滑块和 TCP IK 连续更新目标 |
 | Leader 臂 UART 采样 | 目标 60 Hz | 同步读取 7 个舵机，每个新样本立即更新跟随目标；实际频率取决于串口读取耗时 |
 | 真机同步反馈查询 | 20 Hz | 刷新电机测量缓存，不阻塞实时发送环 |
@@ -255,7 +307,7 @@ ROS 已建立的连接和异步反馈循环冲突。ROS 适配层还提供：
 当前 SDK URDF 相比旧模型的质量调整如下：
 
 | Link | 旧质量 | 新质量 | 变化 |
-|---|---:|---:|---:|
+| --- | ---: | ---: | ---: |
 | link2 | 1.972 kg | 1.552 kg | −0.420 kg |
 | link3 | 1.062 kg | 1.252 kg | +0.190 kg |
 | link4 | 0.660 kg | 0.460 kg | −0.200 kg |
@@ -265,7 +317,7 @@ ROS 已建立的连接和异步反馈循环冲突。ROS 适配层还提供：
 Pinocchio 模型总质量从约 6.3174 kg 降为 6.0085 kg。零位重力矩变化如下：
 
 | 关节 | 旧版 | 新版 | 变化 |
-|---|---:|---:|---:|
+| --- | ---: | ---: | ---: |
 | J2 | +1.833 N·m | +1.545 N·m | −15.7% |
 | J3 | +6.704 N·m | +6.764 N·m | +0.9% |
 | J4 | +1.957 N·m | +2.001 N·m | +2.2% |
